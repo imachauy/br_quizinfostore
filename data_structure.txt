@@ -1,0 +1,78 @@
+Book
+CREATE (b:Book {
+  contents_id: "64a08e5f1e6c39faeb90108c430eb120",
+  contents_name: "未来へ広がる数学 2年",
+  subject: "",
+  difficulty_level: 3, //どう決める？ひとまず空値にする
+  type: "",
+  school_year: "",
+  school_id: ""
+})
+
+BookSection //1ページにも対応
+CREATE (bs:BookSection {
+  contentssection_id: "64a08e5f1e6c39faeb90108c430eb120_60_75",
+  contents_id: "64a08e5f1e6c39faeb90108c430eb120",
+  page_start: 60,
+  page_end: 75,
+  contents: "",
+  images: "",
+  vsm: ""
+})
+
+Quiz
+CREATE (q:Quiz {
+  quiz_id: "64a08e5f1e6c39faeb90108c430eb120_62_1", //KPで自動付与可能？
+  order_no: 1,
+  recommendation_id: "REC_005", //これはなんだ？
+  recommendation_title: "変化の割合の基礎確認", //これはなんだ？
+  difficulty_level: 2, //どうつける？
+})
+
+Unit
+一次関数 -> 一次関数のグラフ 全てUnitで表現
+CREATE (u:Unit {
+  unit_id: "", //KP側で自動設定
+  unit_name: "一次関数",
+  subject: "",
+  school_year: "",
+  national_study_code: "8250234", //保留
+})
+
+Concept //キーワード
+CREATE (c:Concept {
+  concept_id: "",
+  concept_name: "変化の割合",
+  description: "", //どう作る？
+  author: "system_admin",
+  created_at: "2025-04-01T10:00:00Z"
+})
+Relationships
+
+PART_OF
+#1（集合）が#2（集合）の部分集合であって、#2と同系の他のどの集合との部分集合にもなり得ないとき
+CREATE (#1)-[:PART_OF]->(#2)
+CREATE (bs)-[:PART_OF]->(b)
+CREATE (u)-[:PART_OF]->(u)
+CREATE (bs)-[:PART_OF]->(b)
+CREATE (q)-[:PART_OF]->(bs)
+
+CONTAINS
+#1（集合）が#2（集合）の部分集合であって、PART_OFの条件を満たしていないとき。
+CREATE (#1)-[:CONTAINS {num: 1}]->(#2)
+num: #1の中にある#2の出現回数
+CREATE (bp)-[:CONTAINS {num: 1}]->(c)
+CREATE (q)-[:CONTAINS {num: 1}]->(c)
+
+RELATED_TO
+#1（集合）が#2（集合）と共通部分を持つとき
+CREATE (#1)-[:RELATED_TO {ratio: 0.5}]->(#2)
+ratio: #1が#2とどのくらい関連があるか（#1と他の#2ノードとの関連の相対的な強さ）
+CREATE (bp)-[:RELATED_TO {ratio: 0.5, rank: 1}]->(u)
+CREATE (q)-[:RELATED_TO {ratio: 0.5, rank: 1}]->(u)
+CREATE (c)-[:RELATED_TO {ratio: 0.5, rank: 1}]->(u)
+
+FOLLOWS
+#1と#2は共通部分を持たない場合。#2を#1の後に学習するという前後関係を表す。
+CREATE (#1)-[:FOLLOWS]->(#2)
+CREATE (u)-[:FOLLOWS]->(u)
