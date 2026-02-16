@@ -6,19 +6,40 @@ import json
 import ast
 import base64
 import csv
-import datetime
-from pathlib import Path
+import logging
+import urllib.request
+import urllib.error
 from statistics import median
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
-from pdf2image import convert_from_bytes, convert_from_path
+from pdf2image import convert_from_bytes
 from neo4j import GraphDatabase
 from openai import OpenAI
 from sklearn.metrics.pairwise import cosine_similarity
 
+# content_info.py をモジュールとしてインポート
+import content_info
+
+# ==========================================
+# ログ・環境設定
+# ==========================================
+logging.basicConfig(level="INFO", format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+# Neo4j接続設定
+NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+NEO4J_AUTH = (os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD", "password"))
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+REFERENCE_JSON_PATH = "parent_contentpage.json"
+TFIDF_CSV_PATH = "unit_tfidf_matrix_normalized.csv"
+
+# グローバル変数としてEstimatorを保持
+global_estimator = None
+
 # ==========================================
 # 0. クラス定義: PageUnitEstimator
-# (単元推定を行うためのクラス)
 # ==========================================
 class PageUnitEstimator:
     def __init__(self, neo4j_uri, neo4j_auth, openai_api_key, reference_json_path, tfidf_csv_path):
@@ -27,12 +48,12 @@ class PageUnitEstimator:
         self.client = OpenAI(api_key=openai_api_key)
         
         # 1. 教科書データ(Reference JSON)の読み込み
-        print(f"Loading reference data from {reference_json_path}...")
+        logger.info(f"Loading reference data from {reference_json_path}...")
         try:
             with open(reference_json_path, 'r', encoding='utf-8') as f:
                 raw_data = json.load(f)
         except Exception as e:
-            print(f"Error loading JSON: {e}")
+            logger.error(f"Error loading JSON: {e}")
             raw_data = []
 
         self.reference_records = []
@@ -43,7 +64,6 @@ class PageUnitEstimator:
             vsm_val = record.get('vsm')
             vec = None
             
-            # VSMがリストか文字列かを判定してnumpy配列化
             if isinstance(vsm_val, list):
                 if len(vsm_val) > 0:
                     vec = np.array(vsm_val)
@@ -59,44 +79,40 @@ class PageUnitEstimator:
                 self.reference_records.append(record)
                 vsm_list.append(vec)
         
-        # 行列化 (計算高速化)
         if vsm_list:
             self.reference_vsm_matrix = np.vstack(vsm_list)
         else:
             self.reference_vsm_matrix = np.array([])
         
-        # 2. TF-IDF行列の読み込み (CSV)
-        # 構造: {unit_id: {keyword: score, ...}, ...}
-        print(f"Loading TF-IDF matrix from {tfidf_csv_path}...")
+        # 2. TF-IDF行列の読み込み
+        logger.info(f"Loading TF-IDF matrix from {tfidf_csv_path}...")
         self.tfidf_data = {}
         self.tfidf_keywords = set()
         
         try:
             with open(tfidf_csv_path, 'r', encoding='utf-8') as f:
                 reader = csv.DictReader(f)
-                # ヘッダーからキーワード一覧を取得 (unit_id以外)
                 if reader.fieldnames:
                     self.tfidf_keywords = set(reader.fieldnames) - {'unit_id'}
                 
                 for row in reader:
                     uid = row.get('unit_id')
                     if uid:
-                        # スコアをfloatに変換して格納
                         scores = {}
                         for k, v in row.items():
                             if k != 'unit_id':
                                 try:
                                     val = float(v)
-                                    if val > 0: # 0より大きいものだけ保持（メモリ節約）
+                                    if val > 0:
                                         scores[k] = val
                                 except:
                                     pass
                         self.tfidf_data[str(uid)] = scores
         except Exception as e:
-            print(f"Error loading CSV: {e}")
+            logger.error(f"Error loading CSV: {e}")
 
         # 3. Concept辞書のロード
-        print("Loading concepts from Neo4j...")
+        logger.info("Loading concepts from Neo4j...")
         self.concepts = self._fetch_concepts()
 
     def close(self):
@@ -108,10 +124,14 @@ class PageUnitEstimator:
         WHERE toInteger(c.concept_id) > 989999999
         RETURN c.concept_name AS name
         """
-        with self.driver.session() as session:
-            result = session.run(query)
-            concepts = [record["name"] for record in result]
-        return sorted(concepts, key=len, reverse=True)
+        try:
+            with self.driver.session() as session:
+                result = session.run(query)
+                concepts = [record["name"] for record in result]
+            return sorted(concepts, key=len, reverse=True)
+        except Exception as e:
+            logger.error(f"Neo4j Error: {e}")
+            return []
 
     def _extract_keywords_recursive(self, text):
         text_info_tmp = text
@@ -125,53 +145,46 @@ class PageUnitEstimator:
         return extracted_counts
 
     def _get_embedding(self, text):
-        """内部計算用"""
         text = text.replace("\n", " ")
         if not text: return np.zeros(1536)
-        response = self.client.embeddings.create(
-            input=[text],
-            model="text-embedding-3-small"
-        )
-        return response.data[0].embedding
+        try:
+            response = self.client.embeddings.create(
+                input=[text],
+                model="text-embedding-3-small"
+            )
+            return response.data[0].embedding
+        except Exception as e:
+            logger.error(f"OpenAI Embedding Error: {e}")
+            return np.zeros(1536)
 
     def process_page(self, text_info, contentssection_id, pre_calculated_vsm=None):
-        # Step 1: Keyword Extraction
         keywords_counts = self._extract_keywords_recursive(text_info)
         detected_keywords = list(keywords_counts.keys())
         
-        # Step 2: Embedding
         if pre_calculated_vsm is not None:
             vsm = np.array(pre_calculated_vsm).reshape(1, -1)
         else:
             vsm = np.array(self._get_embedding(text_info)).reshape(1, -1)
 
-        # Step 3: Unit Estimation
-        
-        # 3-1. TF-IDF Filtering
         valid_keywords = [kw for kw in detected_keywords if kw in self.tfidf_keywords]
         candidate_parent_unit_ids = set()
         
         if valid_keywords:
-            # 各Unitについて、抽出されたキーワードのTF-IDFスコア合計を計算
             for uid, scores_map in self.tfidf_data.items():
                 total_score = sum(scores_map.get(kw, 0.0) for kw in valid_keywords)
                 if total_score > 0:
                     candidate_parent_unit_ids.add(uid)
 
-        # 3-2. VSM Similarity
         if self.reference_vsm_matrix.size == 0:
             return []
             
         similarities = cosine_similarity(vsm, self.reference_vsm_matrix)[0]
         
-        # 3-3 & 3-4. Aggregation (Filtering and Grouping)
-        # {(unit_id, subunit_id): [similarity_values]}
         grouped_sims = {}
 
         for i, record in enumerate(self.reference_records):
             uid = str(record.get('unit_id', ''))
             
-            # TF-IDFフィルタが有効で、かつ候補に含まれていない場合はスキップ
             if candidate_parent_unit_ids and uid not in candidate_parent_unit_ids:
                 continue
                 
@@ -187,13 +200,11 @@ class PageUnitEstimator:
             grouped_sims[key].append(sim)
 
         if not grouped_sims:
-            print(f"  [Estimator] Warning: No unit candidates found for {contentssection_id}")
+            logger.warning(f"  [Estimator] Warning: No unit candidates found for {contentssection_id}")
             return []
 
-        # 中央値の計算とスコアリング
         results = []
         for (parent_id, sub_id), sim_values in grouped_sims.items():
-            # 降順ソートしてTop3を取得
             sim_values.sort(reverse=True)
             top_n_values = sim_values[:3]
             
@@ -206,15 +217,12 @@ class PageUnitEstimator:
                 "score": score
             })
             
-        # 全体スコアでソートしてTop3を返す
         sorted_results = sorted(results, key=lambda x: x['score'], reverse=True)[:3]
         
-        # Step 4: Connect to Neo4j
         self._connect_to_neo4j(contentssection_id, sorted_results)
         return sorted_results
 
     def _connect_to_neo4j(self, contentssection_id, candidates):
-        # ★修正: ratioとrankのみを属性として付与
         query = """
         MATCH (bs:BookSection {contentssection_id: $bs_id})
         MATCH (u:Unit {unit_id: $target_unit_id})
@@ -222,53 +230,23 @@ class PageUnitEstimator:
         SET r.ratio = $score, 
             r.rank = $rank
         """
-        with self.driver.session() as session:
-            for i, cand in enumerate(candidates, 1):
-                target_id = cand['subunit_id']
-                if target_id:
-                    session.run(query, 
-                                bs_id=contentssection_id,
-                                target_unit_id=target_id,
-                                score=float(cand['score']),
-                                rank=i)
-                    print(f"  [Estimator] Connected {contentssection_id} -> SubUnit: {target_id} (Score: {cand['score']:.4f})")
+        try:
+            with self.driver.session() as session:
+                for i, cand in enumerate(candidates, 1):
+                    target_id = cand['subunit_id']
+                    if target_id:
+                        session.run(query, 
+                                    bs_id=contentssection_id,
+                                    target_unit_id=target_id,
+                                    score=float(cand['score']),
+                                    rank=i)
+                        logger.info(f"  [Estimator] Connected {contentssection_id} -> SubUnit: {target_id} (Score: {cand['score']:.4f})")
+        except Exception as e:
+            logger.error(f"Neo4j Connect Error: {e}")
 
 
 # ==========================================
-# 1. 設定・入力データ
-# ALL DATA INCLUDED
-# ==========================================
-# Neo4j接続設定
-URI = "bolt://localhost:7687"
-AUTH = ("neo4j", "password")
-
-# API Key
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-
-# 参照データのパス設定
-REFERENCE_JSON_PATH = "parent_contentpage.json"
-TFIDF_CSV_PATH = "unit_tfidf_matrix_normalized.csv"
-
-# 入力パラメータ
-contents_id = "book_001"
-contents_name = "未来への数学"
-school_id = "sc_999"
-course_name = "2024年度中学1年[数学]標準コース"
-
-# PDFデータの読み込み
-pdf_path = "sample.pdf"
-try:
-    with open(pdf_path, "rb") as f:
-        pdf_data = f.read()
-except FileNotFoundError:
-    print(f"エラー: PDFファイル '{pdf_path}' が見つかりません。")
-    sys.exit(1)
-
-# APIクライアント初期化
-client = OpenAI(api_key=OPENAI_API_KEY)
-
-# ==========================================
-# 2. 抽出関数の定義 (OCR / Vision API)
+# 2. 抽出・画像処理ヘルパー
 # ==========================================
 def encode_image(pil_image):
     buffer = io.BytesIO()
@@ -278,9 +256,9 @@ def encode_image(pil_image):
     return base64_str
 
 def extract_info_from_image_raw(pdf_one_page_image):
+    client = global_estimator.client  # Estimatorのクライアントを再利用
     base64_image = encode_image(pdf_one_page_image)
     
-    # query_text: 数式・文章抽出用
     query_text = '''
         あなたの仕事は画像に含まれている文章を抽出してテキストで出力することです。
         以下の画像には数学の問題・解答が書かれています。この画像に載っているテキストを出力してください。
@@ -290,7 +268,7 @@ def extract_info_from_image_raw(pdf_one_page_image):
         - markdownは必要ありません。
         - 書いてある文字がすべて抽出できない場合は、抽出できた文字のみを出力すること。
         - 画像に含まれるテキストをそのまま出力することができない場合は、なぜできないのか説明してください。
-    '''.format(r"{1", r"}{4", r"}", r"{1", r"}{2", r"}")
+    '''
     
     completion_text = client.chat.completions.create(
       model="o4-mini",
@@ -306,7 +284,6 @@ def extract_info_from_image_raw(pdf_one_page_image):
     )
     text_info = completion_text.choices[0].message.content
 
-    # query_image: 図形説明用
     query_image = '''
         あなたの仕事は画像に含まれている図の説明をテキストで出力することです。
         以下の画像には数学の問題・解答が書かれています。この画像に載っているテキストを出力してください。
@@ -317,7 +294,7 @@ def extract_info_from_image_raw(pdf_one_page_image):
         - markdownは必要ありません。
         - 出力することができない場合は、なぜできないのか説明してください。
         - 文章を書き起こさず、図のみを説明してください。
-        '''.format(r"{1", r"}{4", r"}", r"{1", r"}{2", r"}")
+    '''
         
     completion_image = client.chat.completions.create(
       model="o4-mini",
@@ -335,119 +312,204 @@ def extract_info_from_image_raw(pdf_one_page_image):
 
     return text_info, image_info
 
-# ==========================================
-# 3. 前処理: メタデータの抽出
-# ==========================================
-print("メタデータを抽出中...")
-
-match_subject = re.search(r'\[(.*?)\]', course_name)
-subject = match_subject.group(1) if match_subject else ""
-
-match_year = re.search(r'年度(.*?)年', course_name)
-school_year = (match_year.group(1) + "年") if match_year else ""
-
-print(f"  - Subject: {subject}")
-print(f"  - School Year: {school_year}")
-
-# ==========================================
-# 4. メイン処理 (Neo4j登録、画像変換、単元推定)
-# ==========================================
-print("処理を開始します...")
-
-# 単元推定クラスの初期化
-print("単元推定モジュールを初期化中...")
-estimator = PageUnitEstimator(URI, AUTH, OPENAI_API_KEY, REFERENCE_JSON_PATH, TFIDF_CSV_PATH)
-
-# Book登録用のDriver接続
-driver = GraphDatabase.driver(URI, auth=AUTH)
-
-query_create_book = """
-CREATE (b:Book {
-  contents_id: $contents_id,
-  contents_name: $contents_name,
-  subject: $subject,
-  difficulty_level: "",
-  type: "",
-  school_year: $school_year,
-  school_id: $school_id
-})
-"""
-
-try:
-    # 4-1. Bookノードの作成
-    with driver.session() as session:
-        session.run(query_create_book, 
-                    contents_id=contents_id, 
-                    contents_name=contents_name,
-                    subject=subject, 
-                    school_year=school_year, 
-                    school_id=school_id)
-        print(f"Bookノードを作成しました: {contents_name}")
-
-    # 4-2. PDF画像の変換
-    print("PDFを画像に変換中 (450dpi)...")
-    images = convert_from_bytes(pdf_data, dpi=450, fmt='jpeg')
-    print(f"  - ページ数: {len(images)}")
-
-    # 4-3. 各ページの処理
-    print("各ページの処理を開始します...")
+def download_pdf_bytes(contents_id):
+    """APIからPDFをメモリ上にダウンロードする"""
+    url = content_info.build_pdf_url(contents_id)
+    headers = content_info.build_auth_headers()
     
-    query_create_section = """
-    MATCH (b:Book {contents_id: $contents_id})
-    CREATE (bs:BookSection {
-      contentssection_id: $contentssection_id,
-      contents_id: $contents_id,
-      page_start: $page_start,
-      page_end: $page_end,
-      contents: $contents,
-      images: $images,
-      vsm: $vsm
-    })
-    CREATE (bs)-[:PART_OF]->(b)
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            return response.read()
+    except Exception as e:
+        logger.error(f"Failed to download PDF for {contents_id}: {e}")
+        raise
+
+
+# ==========================================
+# 3. メイン処理ロジック (1コンテンツ分)
+# ==========================================
+def process_single_content(contents_id, school_id, contents_name, course_name):
     """
+    1つのコンテンツ(PDF)に対する処理フロー
+    """
+    logger.info(f"★ START Processing: {contents_name} (ID: {contents_id})")
 
-    with driver.session() as session:
-        for i, image in enumerate(images, start=1):
-            page_id = i
-            
-            # 1. 画像からテキスト・画像情報を抽出 (OpenAI Vision API)
-            text_info, image_info = extract_info_from_image_raw(image)
-            
-            # 2. VSM (Embedding) の計算
-            text_for_embedding = text_info.replace("\n", " ")
-            if text_for_embedding:
-                resp = client.embeddings.create(input=[text_for_embedding], model="text-embedding-3-small")
-                vsm_vector = resp.data[0].embedding # list of float
-            else:
+    # 3-1. メタデータの抽出
+    match_subject = re.search(r'\[(.*?)\]', course_name)
+    subject = match_subject.group(1) if match_subject else ""
+
+    match_year = re.search(r'年度(.*?)年', course_name)
+    school_year = (match_year.group(1) + "年") if match_year else ""
+
+    logger.info(f"  - Meta: Subject={subject}, Year={school_year}")
+
+    try:
+        # 3-2. Bookノードの作成
+        query_create_book = """
+        MERGE (b:Book {contents_id: $contents_id})
+        SET b.contents_name = $contents_name,
+            b.subject = $subject,
+            b.school_year = $school_year,
+            b.school_id = $school_id,
+            b.updated_at = datetime()
+        """
+        with global_estimator.driver.session() as session:
+            session.run(query_create_book, 
+                        contents_id=contents_id, 
+                        contents_name=contents_name,
+                        subject=subject, 
+                        school_year=school_year, 
+                        school_id=school_id)
+            logger.info("  - Book node merged/updated.")
+
+        # 3-3. PDFダウンロードと画像変換
+        pdf_bytes = download_pdf_bytes(contents_id)
+        logger.info("  - PDF downloaded. Converting to images (450dpi)...")
+        
+        # PDFをメモリから読み込んで画像変換 (popplerが必要です)
+        images = convert_from_bytes(pdf_bytes, dpi=450, fmt='jpeg')
+        logger.info(f"  - Converted {len(images)} pages.")
+
+        # 3-4. 各ページ処理ループ
+        query_create_section = """
+        MATCH (b:Book {contents_id: $contents_id})
+        MERGE (bs:BookSection {contentssection_id: $contentssection_id})
+        SET bs.contents_id = $contents_id,
+            bs.page_start = $page_start,
+            bs.page_end = $page_end,
+            bs.contents = $contents,
+            bs.images = $images,
+            bs.vsm = $vsm
+        MERGE (bs)-[:PART_OF]->(b)
+        """
+
+        with global_estimator.driver.session() as session:
+            for i, image in enumerate(images, start=1):
+                page_id = i
+                logger.info(f"  - Processing Page {page_id}...")
+                
+                # OpenAI Vision Extraction
+                text_info, image_info = extract_info_from_image_raw(image)
+                
+                # VSM Calculation
+                text_for_embedding = text_info.replace("\n", " ")
                 vsm_vector = []
+                if text_for_embedding:
+                    try:
+                        resp = global_estimator.client.embeddings.create(input=[text_for_embedding], model="text-embedding-3-small")
+                        vsm_vector = resp.data[0].embedding
+                    except Exception as e:
+                        logger.error(f"  Embedding Error on page {page_id}: {e}")
 
-            # 3. ID生成
-            contentssection_id = f"{contents_id}_{page_id}_{page_id}"
-            
-            # 4. Neo4jへの書き込み (BookSection)
-            session.run(query_create_section,
-                        contentssection_id=contentssection_id,
-                        contents_id=contents_id,
-                        page_start=page_id,
-                        page_end=page_id,
-                        contents=text_info,
-                        images=image_info,
-                        vsm=vsm_vector)
-            
-            print(f"  - Page {page_id} BookSection登録完了 (ID: {contentssection_id}, VSM格納済)")
+                # ID生成 (ご指定のフォーマット)
+                contentssection_id = f"{contents_id}_{page_id}_{page_id}"
+                
+                # Neo4j登録
+                session.run(query_create_section,
+                            contentssection_id=contentssection_id,
+                            contents_id=contents_id,
+                            page_start=page_id,
+                            page_end=page_id,
+                            contents=text_info,
+                            images=image_info,
+                            vsm=vsm_vector)
+                
+                # 単元推定実行
+                global_estimator.process_page(text_info, contentssection_id, pre_calculated_vsm=vsm_vector)
 
-            # 5. 単元推定と紐付け処理
-            # 計算済みのvsm_vectorを渡して、再計算を防止する
-            print(f"    - 単元推定を実行中...")
-            estimator.process_page(text_info, contentssection_id, pre_calculated_vsm=vsm_vector)
+        logger.info(f"✔ Completed: {contents_name}")
 
-    print("全ての処理が完了しました。")
+    except Exception as e:
+        logger.error(f"❌ Failed to process {contents_id}: {e}", exc_info=True)
 
-except Exception as e:
-    print(f"エラーが発生しました: {e}")
-finally:
-    # リソースの解放
-    if 'driver' in locals():
-        driver.close()
-    if 'estimator' in locals():
-        estimator.close()
+
+# ==========================================
+# 4. content_info.py へのモンキーパッチ
+# ==========================================
+def custom_handle_rows(rows):
+    """
+    content_info.py の handle_rows を乗っ取り、
+    検証OKだったものを process_single_content に流す
+    """
+    logger.info("Intercepted batch: Processing %s rows", len(rows))
+    
+    candidates = []
+    for row in rows:
+        if row[content_info.COL_OPERATION_NAME] != "REGISTER_CONTENTS":
+            continue
+        c_id = row[content_info.COL_CONTENTS_ID]
+        if not c_id: continue
+
+        item = {
+            "contents_id": c_id,
+            "contents_name": row[content_info.COL_CONTENTS_NAME],
+            "school_id": row[content_info.COL_SCHOOL_ID],
+            "context_label": row[content_info.COL_CONTEXT_LABEL]
+        }
+        candidates.append(item)
+
+    if not candidates:
+        return
+
+    # PDFが存在するか検証 (並列)
+    verified_items = []
+    def worker(item):
+        try:
+            content_info.check_pdf_endpoint(item["contents_id"])
+            return item
+        except RuntimeError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=content_info.LEAF_MAX_WORKERS) as executor:
+        futures = [executor.submit(worker, item) for item in candidates]
+        for future in as_completed(futures):
+            res = future.result()
+            if res:
+                verified_items.append(res)
+
+    # 重い処理なので1件ずつ順次実行
+    for item in verified_items:
+        process_single_content(
+            contents_id=item["contents_id"], 
+            school_id=item["school_id"], 
+            contents_name=item["contents_name"],
+            course_name=item["context_label"] # context_labelをcourse_nameとして利用
+        )
+
+# ==========================================
+# 5. メイン実行部
+# ==========================================
+def main():
+    global global_estimator
+
+    if not OPENAI_API_KEY:
+        logger.error("Missing OPENAI_API_KEY")
+        return
+
+    # 1. 重いクラスを初期化 (初回のみ)
+    logger.info("Initializing PageUnitEstimator...")
+    global_estimator = PageUnitEstimator(
+        neo4j_uri=NEO4J_URI,
+        neo4j_auth=NEO4J_AUTH,
+        openai_api_key=OPENAI_API_KEY,
+        reference_json_path=REFERENCE_JSON_PATH,
+        tfidf_csv_path=TFIDF_CSV_PATH
+    )
+
+    # 2. モンキーパッチ適用
+    logger.info("Applying Monkey Patch to content_info...")
+    content_info.handle_rows = custom_handle_rows
+
+    # 3. 監視ループ開始
+    logger.info("Starting monitoring loop...")
+    try:
+        content_info.main()
+    except KeyboardInterrupt:
+        logger.info("Stopping...")
+    finally:
+        if global_estimator:
+            global_estimator.close()
+
+if __name__ == "__main__":
+    main()
